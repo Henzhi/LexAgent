@@ -123,6 +123,7 @@ docker compose up -d                        # pgvector / redis（本机已有旧
    - **刷新 / 切页回来 → 自动续流**：流快照持久化在 sessionStorage（`lawrag_pending_stream`，500ms 节流），`onMounted` 重建在途回答后调 `resumeChat(requestId, lastSeq)` 续流；快照超 9 分钟丢弃（事件日志 TTL 600s 留余量），续流失败降级提示「已中断，请重新提问」。快照存 sessionStorage 而非 localStorage：多标签页会话独立，不会把 A 标签页的流续到 B。
    - **只有「停止」按钮与登出才真取消**（abort + `/chat/cancel` + 清快照）；删除正在生成的会话同样立即停（答案已无处可落）。
    - **请求身份用 `myRequestId` 固化**：`consumeGeneration` 内一律用本请求 id 判断"我是否仍是当前请求"，不要读全局 `currentRequestId` 判断——切会话后新请求会覆盖它，旧流收尾会误清新请求状态 / 清不掉自己的 `activeStream`。
+   - 发送前固定请求 ID 和控制器，`updateStream` 必须携带原 `sid` 和 `requestId`。只有 `[DONE]` 标记 SSE 正常结束，提前断开交给游标续流。服务端 `error` 是终止事件，失败片段与提示标记为 `localOnly`，在取历史和计算保存增量前过滤。
 
 14. **知识库文档状态与版本治理（D-0907-1~4，2026-09-07）**：`documents.status` 是**检索可见性的唯一开关**，取值 `active` / `superseded` / `duplicate`（失效版还写 `superseded_by` 指向保留版）。
    - **检索路径必须带 `d.status = 'active'` 谓词**——`PgvectorStore.search()`、`fetch_all_active_chunks()`（BM25 源）、`article_router`、`law_centroids` 四处都已加，**新增任何检索路径必须同步加**，否则标记形同虚设（守护测试 `tests/test_doc_status_filter.py` 捕获真实 SQL 断言，漏过滤直接红）。

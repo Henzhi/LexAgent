@@ -56,12 +56,31 @@ describe('beginStream / 快照持久化', () => {
   it('updateStream 推进游标与答案（旧 seq 不回退），节流后落盘', () => {
     const store = useChatStore()
     store.beginStream('s1', 'req_1')
-    store.updateStream({ seq: 3, answer: 'abc' })
-    store.updateStream({ seq: 2 }) // 乱序/重复事件不得回退游标
-    store.updateStream({ answer: 'abcd', sources: [{ law_name: '民法典' }] })
+    const stream = { sid: 's1', requestId: 'req_1' }
+    store.updateStream({ ...stream, seq: 3, answer: 'abc' })
+    store.updateStream({ ...stream, seq: 2 }) // 乱序/重复事件不得回退游标
+    store.updateStream({ ...stream, answer: 'abcd', sources: [{ law_name: '民法典' }] })
     flushPersist()
     const raw = JSON.parse(sessionStorage.getItem(PENDING_KEY))
     expect(raw).toMatchObject({ lastSeq: 3, answer: 'abcd', sources: [{ law_name: '民法典' }] })
+  })
+
+  it.each([
+    ['A', 'req_A'],
+    ['B', 'req_old'],
+    ['A', 'req_B'],
+  ])('忽略不属于当前快照的更新（%s / %s）', (sid, requestId) => {
+    const store = useChatStore()
+    store.beginStream('A', 'req_A')
+    store.switchSession('B')
+    store.beginStream('B', 'req_B')
+    const current = { sid: 'B', requestId: 'req_B', seq: 2, answer: '乙', sources: [{ id: 2 }] }
+    store.updateStream(current)
+    store.updateStream({ sid, requestId, seq: 20, answer: '甲', sources: [{ id: 1 }] })
+    flushPersist()
+    expect(JSON.parse(sessionStorage.getItem(PENDING_KEY))).toMatchObject({
+      sid: 'B', requestId: 'req_B', lastSeq: 2, answer: '乙', sources: [{ id: 2 }],
+    })
   })
 
   it('traces 只保留最近 80 条，防止撑爆配额', () => {
@@ -154,6 +173,26 @@ describe('switchSession 会话语义（D-0904-1）', () => {
 })
 
 describe('pending 快照恢复（D-0904-2）', () => {
+  it('新标签页首次提问后刷新，当前会话与续流快照仍匹配', () => {
+    const store = useChatStore()
+    const sid = store.sessionId
+    store.beginStream(sid, 'req_1')
+    flushPersist()
+    expect(sessionStorage.getItem(SESSION_KEY)).toBe(sid)
+    setActivePinia(createPinia())
+    const restored = useChatStore()
+    expect(restored.sessionId).toBe(sid)
+    expect(restored.activeStream).toMatchObject({ sid, requestId: 'req_1', connected: false })
+  })
+
+  it('旧版只保存了快照时沿用快照会话，已切换的会话优先', () => {
+    writePending({ sid: 'A', requestId: 'req_A' })
+    expect(useChatStore().sessionId).toBe('A')
+    sessionStorage.setItem(SESSION_KEY, 'B')
+    setActivePinia(createPinia())
+    expect(useChatStore().sessionId).toBe('B')
+  })
+
   it('有效快照 → activeStream 重建且 connected=false（允许续流），进度可读', () => {
     writePending({ sid: 's1', requestId: 'req_9', lastSeq: 5, answer: '部分', sources: [], traces: [{ text: 't', kind: 'thinking' }] })
     const store = useChatStore()

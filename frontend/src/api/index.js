@@ -142,7 +142,8 @@ async function* consumeSSE(resp) {
   try {
     while (true) {
       const { done, value } = await reader.read()
-      if (done) break
+      // 服务端正常结束必发 [DONE]。提前 EOF 交给上层按 seq 续流，避免把半截回答当成完整结果保存。
+      if (done) throw new Error('回答流意外中断，请重试')
       buffer += decoder.decode(value, { stream: true })
 
       let sep

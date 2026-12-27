@@ -35,7 +35,16 @@ function loadPending() {
 }
 
 export const useChatStore = defineStore('chat', () => {
-  const sessionId = ref(sessionStorage.getItem(SESSION_KEY) || crypto.randomUUID())
+  const pending = loadPending()
+  // 首次提问前也要记住当前会话，否则刷新后新 UUID 无法匹配续流快照。
+  // 兼容旧版只留下快照的标签页，用户明确切换过的会话优先。
+  const storedSid = sessionStorage.getItem(SESSION_KEY)
+  const sessionId = ref(storedSid || pending?.sid || crypto.randomUUID())
+  if (!storedSid) {
+    try {
+      sessionStorage.setItem(SESSION_KEY, sessionId.value)
+    } catch { /* 配额不足时仍允许在内存中使用当前会话 */ }
+  }
   const messages = ref([])
   const sending = ref(false)
 
@@ -45,7 +54,6 @@ export const useChatStore = defineStore('chat', () => {
   // - 仅当前这一个请求（sid + requestId 定位），结束时清空。
   // 2026-09-04：刷新后由 sessionStorage 的快照重建（traces 用于恢复思考区，
   // lastSeq/answer/sources 用于按游标续流）。
-  const pending = loadPending()
   // connected：当前流是否有一条"活着的 SSE 连接"（2026-09-04 防重复续流）。
   // 从 sessionStorage 快照重建（刷新后）必然没有活连接 → false，此时才允许
   // resume；切页保活的流连接仍在（beginStream → true），回到页面绝不能再发
@@ -108,6 +116,9 @@ export const useChatStore = defineStore('chat', () => {
 
   // 更新续流游标 / 已生成内容（非渲染路径，节流落盘）
   function updateStream(patch = {}) {
+    // 后台流继续写自己的消息，但不能覆盖其他请求的续流快照。
+    const s = activeStream.value
+    if (!s || s.sid !== patch.sid || s.requestId !== patch.requestId) return
     if (patch.seq != null && patch.seq > (progress.lastSeq || 0)) progress.lastSeq = patch.seq
     if (patch.answer != null) progress.answer = patch.answer
     if (patch.sources != null) progress.sources = patch.sources

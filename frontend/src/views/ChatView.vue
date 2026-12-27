@@ -269,23 +269,31 @@ async function refreshSessions() {
 
 async function loadCurrentSession() {
   const sid = chat.sessionId
+  // 历史请求返回时可能已切换会话，或用户已经发出了新问题。
+  const messages = chat.messages
+  const count = messages.length
+  const stillCurrent = () => viewActive.value && chat.sessionId === sid &&
+    chat.messages === messages && messages.length === count
   // 切页保活：本会话仍有生成在进行（SSE 未被路由切换中断，store 已含最新流式
   // 内容）→ 不重拉历史覆盖正在增长的答案，只恢复组件局部状态（思考轨迹）。
-  if (chat.activeStream && chat.activeStream.sid === sid) {
+  const stream = chat.activeStream
+  if (stream?.sid === sid) {
     // 刷新后消息区是空的（Pinia 重建），先把历史拉回来补上"用户提问"，
     // 否则续流回填的回答会孤零零悬在那里看不到问题。
     if (chat.messages.length === 0) {
-      try {
-        const data = await loadHistory(sid)
-        if (data.history?.length) {
-          chat.messages = data.history
-          chat.setBaseline(sid, chat.messages.length)
-        }
-      } catch { /* 历史拉取失败不阻断续流，继续回填进行中的回答 */ }
+      const data = await loadHistory(sid).catch(() => null) // 历史拉取失败不阻断续流
+      if (!stillCurrent() || chat.activeStream !== stream) return
+      if (data?.history?.length) {
+        chat.messages = data.history
+        chat.setBaseline(sid, chat.messages.length)
+      }
     }
     // 直接绑定 store 里进行中的同一响应式数组（勿用展开拷贝）：切回页面后，
     // 后台线程仍在向 activeStream.traces 实时追加，绑同一引用才能持续渲染。
-    thinkingTraces.value = chat.activeStream.traces || []
+    thinkingTraces.value = stream.traces || []
+    // 切回仍在运行的会话时重新绑定「停止」。刷新后的快照没有控制器，由续流创建。
+    currentRequestId.value = stream.requestId
+    abortController.value = stream.controller || null
     thinkingOpen.value = true
     // 刷新后内存消息已随 Pinia 重建而清空 —— 用 sessionStorage 快照把进行中的
     // 回答先回填出来（否则用户看到的是"只剩提问、回答空白"），随后由
@@ -311,6 +319,7 @@ async function loadCurrentSession() {
   }
   try {
     const data = await loadHistory(sid)
+    if (!stillCurrent()) return
     if (data.history?.length) {
       // 本地已有更新内容（如刚在后台跑完、服务端持久化还在排队）→ 保留本地，
       // 基线对齐服务端数量，避免误全量覆盖或与排队保存竞争。
@@ -347,7 +356,7 @@ async function loadCurrentSession() {
     }
   } catch {
     // 历史加载失败：基线归零，下轮保存走全量（与旧行为一致）
-    chat.resetBaseline(sid)
+    if (stillCurrent()) chat.resetBaseline(sid)
   }
 }
 
@@ -371,6 +380,9 @@ function scheduleScroll() {
   })
 }
 
+// 失败提示和未完成的片段只在界面展示，不能作为已完成的历史发送或计入保存基线。
+const historyMessages = () => chat.messages.filter(m => !m.localOnly)
+
 // 会话增量保存（2026-09-03 修复「切换对话丢消息/串会话」；基线/串行队列已迁入
 // chat store，见 stores/chat.js —— 路由切页卸载组件后仍存活，避免重挂载时基线
 // 丢失导致误走全量 replace 或与服务端排队保存竞争重复追加）：
@@ -392,9 +404,9 @@ function persistSession(sid, extraMsgs = null) {
   } else {
     // 全量/增量快照：调用瞬间切片并固定 sid
     if (chat.sessionId !== sid) return Promise.resolve() // 视图已切走且无显式增量 → 无可保存
-    const total = chat.messages.length
-    if (total === 0 || total <= baseline) return Promise.resolve()
-    body = baseline === 0 ? [...chat.messages] : chat.messages.slice(baseline)
+    const history = historyMessages()
+    if (history.length <= baseline) return Promise.resolve()
+    body = history.slice(baseline)
     mode = baseline === 0 ? 'replace' : 'append'
   }
   return chat.enqueueSave(() =>
@@ -414,7 +426,9 @@ async function handleSend(query) {
   abortController.value = new AbortController()
   currentRequestId.value = `req_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`
 
-  const recent = chat.messages.slice(-20)  // 不含当前提问
+  // 在第一次 await 前固定请求身份，等待保存提问和刷新列表期间用户可能已开始另一轮。
+  const request = { requestId: currentRequestId.value, controller: abortController.value }
+  const recent = historyMessages().slice(-20)  // 不含当前提问
   chat.messages.push({ role: 'user', content: query })
   await nextTick()
   scrollBottom()
@@ -426,10 +440,15 @@ async function handleSend(query) {
   await persistSession(sid)
   await refreshSessions()
 
+  if (request.controller.signal.aborted) {
+    if (currentRequestId.value === request.requestId) chat.sending = false
+    return
+  }
   if (rewriteEnabled.value) {
+    if (currentRequestId.value !== request.requestId) return
     await doRewrite(query, recent, sid)
   } else {
-    await runStream(query, recent, sid)
+    await runStream(query, recent, sid, request)
   }
 }
 
@@ -465,7 +484,7 @@ async function doRewrite(original, recent, sid) {
 // 用户确认改写结果（已勾选"符合案情"）→ 用改写后的查询检索
 async function confirmRewrite() {
   const finalQuery = (rewriteState.value.proposed || '').trim() || rewriteState.value.original
-  const recent = rewriteState.value.recent || chat.messages.slice(-20)
+  const recent = rewriteState.value.recent || historyMessages().slice(-20)
   const sid = rewriteState.value.sid || chat.sessionId
   rewriteState.value = { ...rewriteState.value, open: false, loading: false }
   await runStream(finalQuery, recent, sid)
@@ -474,15 +493,15 @@ async function confirmRewrite() {
 // 改用原句 / 未改写时确认检索（保证绝对精确）
 async function useOriginal() {
   const original = rewriteState.value.original
-  const recent = rewriteState.value.recent || chat.messages.slice(-20)
+  const recent = rewriteState.value.recent || historyMessages().slice(-20)
   const sid = rewriteState.value.sid || chat.sessionId
   rewriteState.value = { ...rewriteState.value, open: false, loading: false }
   await runStream(original, recent, sid)
 }
 
 // 普通提问流（含智能改写后的检索）：入口与 handleSend 匹配，走统一生成引擎
-async function runStream(query, recent, sid) {
-  await consumeGeneration(query, recent, sid, null)
+async function runStream(query, recent, sid, request) {
+  await consumeGeneration(query, recent, sid, null, request)
 }
 
 // F12 确认续跑（2026-09-03）：确认后在同一 SSE 连接直接生成，不再二次发起 stream
@@ -502,8 +521,8 @@ async function consumeGeneration(query, recent, sid, continuation, opts = {}) {
   if (resuming && (!st || st.sid !== sid)) return
   // 固化本请求 id：切会话后新请求会覆盖全局 currentRequestId，收尾时用它判断
   // "我是否仍是当前请求"，避免旧流收尾误清新请求的状态。
-  const myRequestId = resuming ? st.requestId : currentRequestId.value
-  let ctrl = abortController.value
+  const myRequestId = resuming ? st.requestId : (opts.requestId ?? currentRequestId.value)
+  let ctrl = opts.controller ?? abortController.value
   if (!ctrl || ctrl.signal.aborted) {
     ctrl = new AbortController()
     abortController.value = ctrl
@@ -516,20 +535,31 @@ async function consumeGeneration(query, recent, sid, continuation, opts = {}) {
   // 只有仍属于自己的流才追加 trace（否则会串到新会话的思考区）
   const myStream = () => {
     const s = chat.activeStream
-    return s && s.requestId === myRequestId ? s : null
+    return s && s.sid === sid && s.requestId === myRequestId ? s : null
   }
+  const updateProgress = (patch) => chat.updateStream({ ...patch, sid, requestId: myRequestId })
   // 续流起点：接着快照里已累积的内容继续长，断线期间已生成的部分不丢
   const seed = resuming ? chat.streamProgress() : { answer: '', sources: [], lastSeq: 0 }
   const localThinking = resuming ? [...(st?.traces || [])] : []  // 独立于视图，供中断保存
+  function recordTrace(trace) {
+    localThinking.push(trace)
+    const traces = myStream()?.traces
+    traces?.push(trace)
+    // 切回或刷新后视图可能已经绑定到同一数组。
+    if (canPaint() && thinkingTraces.value !== traces) thinkingTraces.value.push(trace)
+  }
   // 跨 try/catch 共享：正常收尾与中断保存都要用到（放函数顶层，勿下沉到 try 块内）
   let answer = seed.answer || ''
   let sources = seed.sources || []
   if (resuming) {
     currentRequestId.value = myRequestId  // 续流期间"停止"作用在被续的这条流上
-  } else {
+  } else if (!chat.activeStream || currentRequestId.value === myRequestId) {
     chat.beginStream(sid, myRequestId)
   }
+  const stream = myStream()
+  if (stream) stream.controller = ctrl // 仅在内存中保存，不写入 sessionStorage
   try {
+    let serverError = ''
     let lastSeq = seed.lastSeq || 0   // D-M3-12：已收到的最大 seq，重连时作为续流游标
     let attempt = resuming ? 1 : 0    // 续流直接进入 resume 分支
     while (true) {
@@ -561,31 +591,23 @@ async function consumeGeneration(query, recent, sid, continuation, opts = {}) {
         for await (const msg of iter) {
           if (typeof msg.seq === 'number') {
             lastSeq = msg.seq
-            chat.updateStream({ seq: msg.seq })
+            updateProgress({ seq: msg.seq })
           }
-          if (msg.type === 'thinking') {
-            const t = { text: msg.content, kind: 'thinking' }
-            localThinking.push(t)
-            const s = myStream()
-            if (s) s.traces.push(t)
-            if (canPaint()) thinkingTraces.value.push(t)
+          if (msg.type === 'error') {
+            // 服务端已明确宣告失败，重放同一条事件无法恢复这次生成。
+            serverError = msg.content || '处理失败，请稍后重试'
+            break
+          } else if (msg.type === 'thinking') {
+            recordTrace({ text: msg.content, kind: 'thinking' })
           } else if (msg.type === 'tool_call') {
             // F4 过程透明化：记录工具调用
-            const t = { text: `正在调用 ${msg.tool}`, kind: 'tool_call' }
-            localThinking.push(t)
-            const s = myStream()
-            if (s) s.traces.push(t)
-            if (canPaint()) thinkingTraces.value.push(t)
+            recordTrace({ text: `正在调用 ${msg.tool}`, kind: 'tool_call' })
           } else if (msg.type === 'tool_result') {
             // F4 过程透明化：记录工具结果摘要；ok=false 用告警样式区分
-            const t = {
+            recordTrace({
               text: msg.summary || '',
               kind: msg.ok === false ? 'tool_result_error' : 'tool_result',
-            }
-            localThinking.push(t)
-            const s = myStream()
-            if (s) s.traces.push(t)
-            if (canPaint()) thinkingTraces.value.push(t)
+            })
           } else if (msg.type === 'clear') {
             // 校验未通过，清掉最后一条 assistant 消息重新生成
             const list = chat.messagesOf(sid)
@@ -593,11 +615,11 @@ async function consumeGeneration(query, recent, sid, continuation, opts = {}) {
               list.pop()
             }
             answer = ''
-            chat.updateStream({ answer })
+            updateProgress({ answer })
           } else if (msg.type === 'meta') {
             if (msg.sources?.length) {
               sources = msg.sources
-              chat.updateStream({ sources })
+              updateProgress({ sources })
             }
           } else if (msg.type === 'confirmation_required') {
             // F12：B 类场景需人工确认，本次流到此结束，等用户确认后同连接续跑
@@ -618,7 +640,7 @@ async function consumeGeneration(query, recent, sid, continuation, opts = {}) {
               thinkingOpen.value = false  // 思考结束，折叠
             }
             answer += msg.content
-            chat.updateStream({ answer })
+            updateProgress({ answer })
             // 写本请求所属会话的消息数组（后台会话照样累积：切走后跑完落库，
             // 切回即见完整答案；不再受 isActiveView 限制）
             const list = chat.messagesOf(sid)
@@ -635,7 +657,7 @@ async function consumeGeneration(query, recent, sid, continuation, opts = {}) {
         // 流结束兜底：把最后一批 token 的滚动补上（此时 scheduleScroll 可能
         // 尚未执行或已取消），再精确滚一次
         await nextTick()
-        if (viewActive.value) scrollBottom()
+        if (canPaint()) scrollBottom()
         break
       } catch (e) {
         // D-M3-12：仅"非用户主动取消的网络中断"自动重连续流（最多 2 次）；
@@ -645,7 +667,8 @@ async function consumeGeneration(query, recent, sid, continuation, opts = {}) {
         attempt += 1
       }
     }
-    if (confirmState.value.open) {
+    if (serverError) throw new Error(serverError)
+    if (confirmState.value.open && confirmState.value.sid === sid) {
       // F12 等待确认：本次流无回答，不保存会话（确认后续跑正常保存）
     } else if (!answer) {
       if (canPaint()) chat.messagesOf(sid).push({ role: 'assistant', content: '抱歉，没有生成回答，请重试。' })
@@ -681,12 +704,14 @@ async function consumeGeneration(query, recent, sid, continuation, opts = {}) {
       } else if (canPaint()) {
         chat.messagesOf(sid).push({ role: 'assistant', content: '已停止生成。' })
       }
-    } else if (canPaint()) {
+    } else {
       // 续流失败（事件日志过期等）给出人话提示，而不是抛一句"重连失败: 404"
-      const text = /重连|过期/.test(e?.message || '')
+      const text = /事件日志已过期/.test(e?.message || '')
         ? '上次的回答已中断（服务端缓存已过期），请重新提问。'
         : `请求失败: ${e.message}`
-      chat.messagesOf(sid).push({ role: 'assistant', content: text })
+      const list = chat.messagesOf(sid)
+      if (answer && list.at(-1)?.role === 'assistant') list.at(-1).localOnly = true
+      list.push({ role: 'assistant', content: text, localOnly: true })
     }
   }
   // 收尾守卫：本请求仍是最新请求才清理共享状态（isActiveView 只判视图会话，
@@ -732,6 +757,7 @@ async function handleNewChat() {
 }
 
 async function handleSelect(targetId) {
+  if (targetId === chat.sessionId && chat.sending) return
   // 2026-09-04（用户选定语义）：切换会话同样不中断生成 —— 原会话的回答后台
   // 跑完并落库，切回即见完整答案（此前 abort 只是断开连接，后端按 D-M3-12
   // 仍会跑完整轮，结果谁也收不到：前端空白 + Token 照扣）。
@@ -745,6 +771,7 @@ async function handleSelect(targetId) {
   thinkingOpen.value = true
   answered.value = false
   await loadCurrentSession()
+  if (chat.sessionId === targetId) await resumeIfPending()
 }
 
 async function handleDelete(sessionId) {
